@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -87,10 +88,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shareCsv(files: List<RecordingStore.ExportFile>) {
-        val uris = ArrayList(files.map { FileProvider.getUriForFile(this, "$packageName.exports", it.file) })
-        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+        val uris = ArrayList<Uri>(files.map { FileProvider.getUriForFile(this, "$packageName.exports", it.file) })
+        if (uris.isEmpty()) return
+        val intent = Intent(if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
             type = "text/csv"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            if (uris.size == 1) putExtra(Intent.EXTRA_STREAM, uris.single())
+            else putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(intent, "Share CSV files"))

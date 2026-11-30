@@ -24,7 +24,7 @@ This implementation does **not** claim production readiness, sustained 100-hour 
 3. Grant Bluetooth scan/connect permissions when prompted. The scan resumes after permission is granted.
 4. Go to **More → Device**, scan and select the Verity Sense. Wait until offline recording is ready.
 5. Start recording from Device. **More → Sync Recordings** stops active sensor recording, downloads it and saves daily CSVs.
-6. Open **More → Export to CSV** to select streams and a time range. The export opens Android’s share sheet. A custom range selects recording days, and the saved daily files include all recordings for those days.
+6. Open **More → Export to CSV** to select streams and a time range. The export opens Android’s share sheet. Tap an exported file to choose where to save it. A custom range selects recording days, and the saved daily files include all recordings for those days.
 7. Open **More → Phone Data** and turn on collection. Grant location permission. Android shows an ongoing foreground-service notification until collection stops.
 
 > If testing with your **existing local Android Studio project**, copy/adapt these components to that project rather than replacing its `MainActivity` without comparing the current code.

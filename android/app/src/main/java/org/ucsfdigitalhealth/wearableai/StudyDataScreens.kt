@@ -30,6 +30,8 @@ import kotlin.math.roundToInt
 internal fun ExportScreen(
     store: RecordingStore,
     recordings: List<RecordingStore.ExportFile>,
+    availableExports: List<RecordingStore.ExportFile>,
+    save: (RecordingStore.ExportFile) -> Unit,
     share: (List<RecordingStore.ExportFile>) -> Unit,
     upload: () -> Unit
 ) {
@@ -42,7 +44,8 @@ internal fun ExportScreen(
     val starts = remember(recordings) { recordings.mapNotNull(store::recordingStart).sorted() }
     val inRange = if (custom) starts.any { it >= from && it <= to } else starts.isNotEmpty()
     val rangeLabel = starts.takeIf { it.isNotEmpty() }?.let { "${it.first().format(dateTimeLabel)} – ${it.last().format(dateTimeLabel)}" }
-    var exports by remember { mutableStateOf(emptyList<RecordingStore.ExportFile>()) }
+    var exportPaths by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    val exports = availableExports.filter { it.file.path in exportPaths }
     var message by remember { mutableStateOf<String?>(null) }
     var exporting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -70,12 +73,13 @@ internal fun ExportScreen(
         scope.launch {
             exporting = true
             message = null
-            exports = emptyList()
+            exportPaths = arrayListOf()
             try {
                 val streams = SensorStream.entries.filter { it.id in streamIds }.toSet()
-                exports = store.exportDaily(streams, from.takeIf { custom }, to.takeIf { custom })
-                if (exports.isEmpty()) message = "There are no samples for the selected streams."
-                else share(exports)
+                val written = store.exportDaily(streams, from.takeIf { custom }, to.takeIf { custom })
+                exportPaths = ArrayList(written.map { it.file.path })
+                if (written.isEmpty()) message = "There are no samples for the selected streams."
+                else share(written)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -90,7 +94,7 @@ internal fun ExportScreen(
         Group("Exported (${exports.size} files)") {
             exports.forEachIndexed { i, item ->
                 if (i > 0) DividerLine()
-                DataRow("▤", item.file.name, Formatter.formatShortFileSize(context, item.bytes))
+                DataRow("▤", item.file.name, Formatter.formatShortFileSize(context, item.bytes)) { save(item) }
             }
         }
         ActionButton("Share files") { share(exports) }

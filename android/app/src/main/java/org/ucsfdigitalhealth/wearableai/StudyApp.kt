@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -70,6 +71,7 @@ internal fun StudyApp(
         it.id in preferences.getStringSet("streams", setOf("ppg", "acc")).orEmpty()
     }.toSet()) }
     var continuous by rememberSaveable { mutableStateOf(preferences.getBoolean("continuous", true)) }
+    val screenState = rememberSaveableStateHolder()
     val goBack = {
         route = when (route) {
             "Recording" -> "Recordings"
@@ -134,7 +136,7 @@ internal fun StudyApp(
                     }
                 }
             ) { padding ->
-                key(tab, route) {
+                screenState.SaveableStateProvider("$tab:$route") {
                     Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         when (route) {
@@ -167,7 +169,7 @@ internal fun StudyApp(
                             }
                             "Recording Settings" -> RecordingSettings(streams, continuous, save = ::saveRecordingSettings)
                             "Sync Recordings" -> SyncScreen(sync, ready, busy, polar::sync, ::openUpload)
-                            "Export to CSV" -> ExportScreen(store, recordings, onShare, ::openUpload)
+                            "Export to CSV" -> ExportScreen(store, recordings, exports, onSave, onShare, ::openUpload)
                             "Upload to Dropbox" -> UploadScreen(cloud, exports, participant, onConnectDropbox, onUpload)
                             "Recordings" -> {
                                 if (recordings.isEmpty()) Hint("No recordings yet. Sync from the Verity Sense to see them here.")
