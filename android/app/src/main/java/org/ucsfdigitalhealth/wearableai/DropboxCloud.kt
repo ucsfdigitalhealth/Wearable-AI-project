@@ -9,6 +9,8 @@ import com.dropbox.core.v2.files.WriteMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.FileInputStream
 
@@ -18,6 +20,9 @@ class DropboxCloud {
     private var awaitingCallback = false
     private val _status = MutableStateFlow("Not connected to Dropbox")
     val status: StateFlow<String> = _status
+    private val _uploading = MutableStateFlow(false)
+    val uploading: StateFlow<Boolean> = _uploading
+    private val uploadLock = Mutex()
     val isLinked: Boolean get() = credential != null
     val isConfigured: Boolean get() = BuildConfig.DROPBOX_APP_KEY.isNotBlank()
 
@@ -50,7 +55,14 @@ class DropboxCloud {
     }
 
     /** User-triggered upload only. Never sends biometric or GPS data without explicit action. */
-    suspend fun upload(files: List<RecordingStore.ExportFile>, participantId: String) = withContext(Dispatchers.IO) {
+    suspend fun upload(files: List<RecordingStore.ExportFile>, participantId: String) = uploadLock.withLock {
+        _uploading.value = true
+        try {
+            withContext(Dispatchers.IO) { uploadSelected(files, participantId) }
+        } finally { _uploading.value = false }
+    }
+
+    private fun uploadSelected(files: List<RecordingStore.ExportFile>, participantId: String) {
         val token = credential ?: error("Connect Dropbox first")
         require(participantId.matches(Regex("[A-Za-z0-9_-]{1,40}"))) {
             "Participant ID must contain only letters, numbers, _ or -"

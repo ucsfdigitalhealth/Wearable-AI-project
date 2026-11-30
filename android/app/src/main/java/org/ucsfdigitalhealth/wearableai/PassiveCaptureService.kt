@@ -30,7 +30,7 @@ import java.io.BufferedWriter
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneOffset
+import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 
 /** Explicitly enabled foreground capture; Android does not permit silent indefinite background GPS. */
@@ -38,6 +38,8 @@ class PassiveCaptureService : Service(), SensorEventListener, LocationListener {
     companion object {
         const val START = "wearable.phone.START"
         const val STOP = "wearable.phone.STOP"
+        const val APP_STATE = "wearable.phone.APP_STATE"
+        const val EVENT = "event"
         const val CHANNEL = "phone-sensors"
         val isRunning = MutableStateFlow(false)
     }
@@ -51,15 +53,22 @@ class PassiveCaptureService : Service(), SensorEventListener, LocationListener {
     private val counters = ConcurrentHashMap<String, Int>()
     private var registered = false
     private var listeningLocation = false
+    private var latestGyro: FloatArray? = null
+    private var gyroTimestamp = 0L
+    private var stepDay: LocalDate? = null
+    private var stepBaseline = 0L
+    private var previousStepCount = 0L
+    private var stepsBeforeReset = 0L
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val state = when (intent?.action) {
                 Intent.ACTION_SCREEN_ON -> "screen_on"
                 Intent.ACTION_SCREEN_OFF -> "screen_off"
-                Intent.ACTION_USER_PRESENT -> "user_present"
+                Intent.ACTION_USER_PRESENT -> "unlocked"
                 else -> "unknown"
             }
-            write("screen", "timestamp_ns,event", CsvCodec.phoneRow(nowNs(), state))
+            val now = nowNs()
+            write(PhoneStream.SCREEN, now, CsvCodec.phoneRow(now, state))
         }
     }
 
@@ -77,6 +86,15 @@ class PassiveCaptureService : Service(), SensorEventListener, LocationListener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) {
             stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == APP_STATE) {
+            val event = intent.getStringExtra(EVENT)
+            if (registered && event in listOf("app_foreground", "app_background")) {
+                val now = nowNs()
+                write(PhoneStream.SCREEN, now, CsvCodec.phoneRow(now, event))
+            }
+            if (!registered) stopSelf()
             return START_NOT_STICKY
         }
         if (registered) return START_NOT_STICKY
@@ -102,9 +120,9 @@ class PassiveCaptureService : Service(), SensorEventListener, LocationListener {
         }
         registerReceiver(screenReceiver, filter)
         registered = true
-        for (type in listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_MAGNETIC_FIELD)) {
+        for (type in listOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE)) {
             sensorManager.getDefaultSensor(type)?.let { sensor ->
-                sensorManager.registerListener(this, sensor, 200_000, handler) // ~5Hz; phone-dependent
+                sensorManager.registerListener(this, sensor, 100_000, handler)
             }
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED) {
@@ -125,7 +143,8 @@ class PassiveCaptureService : Service(), SensorEventListener, LocationListener {
                 listeningLocation = true
             }
         } catch (_: SecurityException) { /* Permission revoked while starting. Motion may still run. */ }
-        write("screen", "timestamp_ns,event", CsvCodec.phoneRow(nowNs(), "collection_started"))
+        val now = nowNs()
+        write(PhoneStream.SCREEN, now, CsvCodec.phoneRow(now, "collection_started"))
         isRunning.value = true
         return START_NOT_STICKY
     }
@@ -133,42 +152,62 @@ class PassiveCaptureService : Service(), SensorEventListener, LocationListener {
     override fun onSensorChanged(event: SensorEvent) {
         val unixNs = nowNs() + (event.timestamp - SystemClock.elapsedRealtimeNanos())
         when (event.sensor.type) {
-            Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE, Sensor.TYPE_MAGNETIC_FIELD -> {
-                val name = when (event.sensor.type) {
-                    Sensor.TYPE_ACCELEROMETER -> "accelerometer"
-                    Sensor.TYPE_GYROSCOPE -> "gyroscope"
-                    else -> "magnetometer"
-                }
-                // SI units: ACC = m/s^2, GYRO = rad/s, MAG = microtesla.
-                write("motion", "timestamp_ns,sensor,x,y,z,units", CsvCodec.phoneRow(
-                    unixNs, name, event.values[0], event.values[1], event.values[2],
-                    when (name) { "accelerometer" -> "m/s2"; "gyroscope" -> "rad/s"; else -> "uT" }
-                ))
+            Sensor.TYPE_GYROSCOPE -> { latestGyro = event.values.clone(); gyroTimestamp = event.timestamp }
+            Sensor.TYPE_ACCELEROMETER -> {
+                val gyro = latestGyro?.takeIf { kotlin.math.abs(event.timestamp - gyroTimestamp) <= 250_000_000L }
+                val gravity = SensorManager.GRAVITY_EARTH
+                write(PhoneStream.MOTION, unixNs, CsvCodec.phoneRow(unixNs,
+                    event.values[0] / gravity, event.values[1] / gravity, event.values[2] / gravity,
+                    gyro?.get(0), gyro?.get(1), gyro?.get(2)))
             }
-            Sensor.TYPE_STEP_COUNTER -> write("activity", "timestamp_ns,step_counter_since_boot",
-                CsvCodec.phoneRow(unixNs, event.values[0].toLong()))
+            Sensor.TYPE_STEP_COUNTER -> {
+                val steps = stepsToday(unixNs, event.values[0].toLong())
+                write(PhoneStream.ACTIVITY, unixNs, CsvCodec.phoneRow(unixNs, "unknown", 0, steps))
+            }
         }
+    }
+
+    private fun stepsToday(timestamp: Long, current: Long): Long {
+        val day = dayOf(timestamp)
+        val settings = getSharedPreferences("step_counter", MODE_PRIVATE)
+        if (day != stepDay) {
+            stepDay = day
+            val sameDay = settings.getString("day", null) == day.toString()
+            stepBaseline = if (sameDay) settings.getLong("baseline", current) else current
+            previousStepCount = if (sameDay) settings.getLong("last", current) else current
+            stepsBeforeReset = if (sameDay) settings.getLong("before_reset", 0) else 0
+        }
+        if (current < previousStepCount) {
+            stepsBeforeReset += (previousStepCount - stepBaseline).coerceAtLeast(0)
+            stepBaseline = 0
+        }
+        previousStepCount = current
+        settings.edit().putString("day", day.toString()).putLong("baseline", stepBaseline)
+            .putLong("last", current).putLong("before_reset", stepsBeforeReset).apply()
+        return stepsBeforeReset + (current - stepBaseline).coerceAtLeast(0)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onLocationChanged(location: Location) {
-        write("gps", "timestamp_ns,latitude,longitude,altitude_m,accuracy_m,speed_mps,bearing_deg",
-            CsvCodec.phoneRow(location.time * 1_000_000L, location.latitude, location.longitude,
-                location.altitude, location.accuracy, location.speed, location.bearing))
+        val time = location.time * 1_000_000L
+        write(PhoneStream.GPS, time, CsvCodec.phoneRow(time, location.latitude, location.longitude,
+            location.altitude, location.accuracy, if (location.hasSpeed()) location.speed else -1f,
+            if (location.hasBearing()) location.bearing else -1f))
     }
 
     @Synchronized
-    private fun write(stream: String, header: String, row: String) {
-        val day = LocalDate.now(ZoneOffset.UTC).toString()
-        val id = day + "/phone_" + stream
+    private fun write(stream: PhoneStream, time: Long, row: String) {
+        val day = dayOf(time).toString()
+        val id = day + "/phone_" + stream.id
         try {
             val writer = writers.getOrPut(id) {
                 val dayFolder = File(folder, day).also { it.mkdirs() }
-                val file = File(dayFolder, "phone_${stream}_${day.replace("-", "")}.csv")
+                val file = File(dayFolder, "phone_${stream.id}_${day.replace("-", "")}.csv")
+                stream.upgradeIfNeeded(file, File(filesDir, "LegacyPhoneData/$day"))
                 val needsHeader = !file.exists() || file.length() == 0L
-                val w = java.io.FileOutputStream(file, true).bufferedWriter(Charsets.UTF_8, 8192)
-                if (needsHeader) w.appendLine(header)
+                val w = java.io.FileOutputStream(file, true).writer(Charsets.UTF_8).buffered(8192)
+                if (needsHeader) w.appendLine(stream.header)
                 w
             }
             writer.appendLine(row)
@@ -184,6 +223,8 @@ class PassiveCaptureService : Service(), SensorEventListener, LocationListener {
         if (registered) {
             runCatching { unregisterReceiver(screenReceiver) }
             sensorManager.unregisterListener(this)
+            val now = nowNs()
+            write(PhoneStream.SCREEN, now, CsvCodec.phoneRow(now, "collection_stopped"))
         }
         if (listeningLocation) runCatching { locationManager.removeUpdates(this) }
         synchronized(this) { writers.values.forEach { runCatching { it.flush(); it.close() } }; writers.clear() }
@@ -194,4 +235,6 @@ class PassiveCaptureService : Service(), SensorEventListener, LocationListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
     private fun nowNs(): Long = System.currentTimeMillis() * 1_000_000L
+    private fun dayOf(timestamp: Long): LocalDate =
+        Instant.ofEpochSecond(0L, timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
 }

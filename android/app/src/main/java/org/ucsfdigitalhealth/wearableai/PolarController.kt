@@ -1,51 +1,79 @@
 package org.ucsfdigitalhealth.wearableai
 
 import android.content.Context
+import com.polar.androidcommunications.api.ble.model.DisInfo
 import com.polar.sdk.api.PolarBleApi
 import com.polar.sdk.api.PolarBleApiCallback
 import com.polar.sdk.api.PolarBleApiDefaultImpl
+import com.polar.sdk.api.PolarBleDisconnectInfo
 import com.polar.sdk.api.model.PolarDeviceInfo
+import com.polar.sdk.api.model.PolarHealthThermometerData
+import com.polar.sdk.api.model.PolarOfflineRecordingData
+import com.polar.sdk.api.model.PolarOfflineRecordingResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalDateTime
+import java.util.UUID
 
 /** Real BLE offline-recording sync, with no simulated success paths. */
 class PolarController(context: Context, private val store: RecordingStore) {
     data class SensorDevice(val id: String, val name: String, val rssi: Int)
+    enum class SyncStep(val title: String) {
+        CONNECTING("Connecting to device"), DOWNLOADING("Downloading recordings"), CONVERTING("Converting to CSV"),
+        SAVING("Saving to phone"), COMPLETE("Complete")
+    }
+    data class SyncState(val step: SyncStep? = null, val progress: Float = 0f, val message: String = "")
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val api: PolarBleApi = PolarBleApiDefaultImpl.defaultImplementation(context, setOf(
         PolarBleApi.PolarBleSdkFeature.FEATURE_HR,
         PolarBleApi.PolarBleSdkFeature.FEATURE_DEVICE_INFO,
         PolarBleApi.PolarBleSdkFeature.FEATURE_BATTERY_INFO,
+        PolarBleApi.PolarBleSdkFeature.FEATURE_POLAR_ONLINE_STREAMING,
         PolarBleApi.PolarBleSdkFeature.FEATURE_POLAR_OFFLINE_RECORDING,
         PolarBleApi.PolarBleSdkFeature.FEATURE_POLAR_DEVICE_TIME_SETUP
     ))
     private var scanJob: Job? = null
     private var liveHrJob: Job? = null
+    private var liveSensorJob: Job? = null
     private var deviceId: String? = null
     private val _devices = MutableStateFlow<List<SensorDevice>>(emptyList())
     private val _connected = MutableStateFlow<String?>(null)
     private val _status = MutableStateFlow("Disconnected")
     private val _busy = MutableStateFlow(false)
-    private val _progress = MutableStateFlow(0f)
+    private val _sync = MutableStateFlow(SyncState())
+    private val _ready = MutableStateFlow(false)
+    private val onlineStreamsReady = MutableStateFlow(false)
+    private val _battery = MutableStateFlow<Int?>(null)
+    private val _firmware = MutableStateFlow<String?>(null)
+    private val _recording = MutableStateFlow(false)
     private val _latestHr = MutableStateFlow<Int?>(null)
+    private val _ppg = MutableStateFlow<List<Float>>(emptyList())
+    private val _acc = MutableStateFlow<List<List<Float>>>(emptyList())
 
     val devices: StateFlow<List<SensorDevice>> = _devices
     val connected: StateFlow<String?> = _connected
     val status: StateFlow<String> = _status
     val busy: StateFlow<Boolean> = _busy
-    val progress: StateFlow<Float> = _progress
+    val syncState: StateFlow<SyncState> = _sync
+    val ready: StateFlow<Boolean> = _ready
+    val battery: StateFlow<Int?> = _battery
+    val firmware: StateFlow<String?> = _firmware
+    val recording: StateFlow<Boolean> = _recording
     val latestHr: StateFlow<Int?> = _latestHr
+    val ppg: StateFlow<List<Float>> = _ppg
+    val acc: StateFlow<List<List<Float>>> = _acc
 
     init {
         api.setAutomaticReconnection(true)
@@ -60,19 +88,59 @@ class PolarController(context: Context, private val store: RecordingStore) {
             }
             @Suppress("DEPRECATION")
             override fun deviceDisconnected(polarDeviceInfo: PolarDeviceInfo) {
-                _connected.value = null
-                _status.value = "Disconnected from " + polarDeviceInfo.name
+                clearConnection(polarDeviceInfo)
             }
-            override fun deviceDisconnected(polarDeviceInfo: PolarDeviceInfo, info: com.polar.sdk.api.PolarBleDisconnectInfo) {
-                _connected.value = null
-                _status.value = "Disconnected: " + polarDeviceInfo.name
+            override fun deviceDisconnected(polarDeviceInfo: PolarDeviceInfo, info: PolarBleDisconnectInfo) {
+                clearConnection(polarDeviceInfo)
             }
             override fun bleSdkFeatureReady(identifier: String, feature: PolarBleApi.PolarBleSdkFeature) {
-                if (feature == PolarBleApi.PolarBleSdkFeature.FEATURE_POLAR_OFFLINE_RECORDING) {
+                if (identifier == _connected.value && feature == PolarBleApi.PolarBleSdkFeature.FEATURE_POLAR_ONLINE_STREAMING) {
+                    onlineStreamsReady.value = true
+                }
+                if (identifier == _connected.value && feature == PolarBleApi.PolarBleSdkFeature.FEATURE_POLAR_OFFLINE_RECORDING) {
+                    _ready.value = true
                     _status.value = "Ready to sync offline recordings"
+                    scope.launch {
+                        try {
+                            val recording = api.getOfflineRecordingStatus(identifier).isNotEmpty()
+                            if (_connected.value == identifier) _recording.value = recording
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) { /* The device may disconnect during the status check. */ }
+                    }
                 }
             }
+
+            override fun batteryLevelReceived(identifier: String, level: Int) {
+                if (identifier == deviceId) _battery.value = level
+            }
+
+            override fun disInformationReceived(identifier: String, uuid: UUID, value: String) {
+                if (identifier == deviceId && uuid == firmwareRevision) _firmware.value = value
+            }
+
+            override fun disInformationReceived(identifier: String, disInfo: DisInfo) {
+                if (identifier == deviceId && (disInfo.key == firmwareRevision.toString() || disInfo.key.contains("firmware", true))) {
+                    _firmware.value = disInfo.value
+                }
+            }
+
+            override fun htsNotificationReceived(identifier: String, data: PolarHealthThermometerData) = Unit
         })
+    }
+
+    private val firmwareRevision = UUID.fromString("00002a26-0000-1000-8000-00805f9b34fb")
+
+    private fun clearConnection(info: PolarDeviceInfo) {
+        if (info.deviceId != _connected.value) return
+        stopLive()
+        _connected.value = null
+        _ready.value = false
+        onlineStreamsReady.value = false
+        _recording.value = false
+        _battery.value = null
+        _firmware.value = null
+        _status.value = "Disconnected: ${info.name}"
     }
 
     fun scan() {
@@ -81,21 +149,22 @@ class PolarController(context: Context, private val store: RecordingStore) {
         _status.value = "Scanning for Polar sensors..."
         scanJob = scope.launch {
             try {
-                api.searchForDevice().collect { info ->
-                    if (!info.name.contains("Verity", ignoreCase = true) &&
-                        !info.name.contains("Polar", ignoreCase = true)) return@collect
-                    val record = SensorDevice(info.deviceId, info.name, info.rssi)
-                    _devices.value = (_devices.value.filterNot { it.id == record.id } + record)
-                        .sortedByDescending { it.rssi }
+                withTimeoutOrNull(12_000) {
+                    api.searchForDevice().collect { info ->
+                        if (!info.name.contains("Verity", ignoreCase = true) &&
+                            !info.name.contains("Polar", ignoreCase = true)) return@collect
+                        val record = SensorDevice(info.deviceId, info.name, info.rssi)
+                        _devices.value = (_devices.value.filterNot { it.id == record.id } + record)
+                            .sortedByDescending { it.rssi }
+                    }
                 }
+                _status.value = if (_devices.value.isEmpty()) "No Polar sensors found. Try scanning again."
+                else "Scan complete. Select a sensor to connect."
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (ex: Exception) {
-                if (ex !is kotlinx.coroutines.CancellationException) _status.value = "Scan error: " + ex.message
+                _status.value = "Scan error: " + ex.message
             }
-        }
-        scope.launch {
-            delay(12_000)
-            scanJob?.cancel()
-            if (_connected.value == null) _status.value = "Scan complete. Select a sensor to connect."
         }
     }
 
@@ -108,9 +177,8 @@ class PolarController(context: Context, private val store: RecordingStore) {
     }
 
     fun disconnect() {
-        stopLiveHr()
+        stopLive()
         deviceId?.let { runCatching { api.disconnectFromDevice(it) } }
-        _connected.value = null
     }
 
     fun startLiveHr() {
@@ -133,13 +201,58 @@ class PolarController(context: Context, private val store: RecordingStore) {
         _latestHr.value = null
     }
 
+    fun startLive() {
+        val id = _connected.value ?: return
+        if (liveSensorJob?.isActive == true) return
+        startLiveHr()
+        liveSensorJob = scope.launch {
+            onlineStreamsReady.first { it }
+            launch {
+                streamSensor {
+                    val type = SensorStream.PPG.type
+                    val settings = api.requestStreamSettings(id, type).maxSettings()
+                    api.startPpgStreaming(id, settings).collect { batch ->
+                        _ppg.value = (_ppg.value + batch.samples.mapNotNull { it.channelSamples.firstOrNull()?.toFloat() }).takeLast(300)
+                    }
+                }
+            }
+            launch {
+                streamSensor {
+                    val type = SensorStream.ACC.type
+                    val settings = api.requestStreamSettings(id, type).maxSettings()
+                    api.startAccStreaming(id, settings).collect { batch ->
+                        _acc.value = (_acc.value + batch.samples.map { listOf(it.x.toFloat(), it.y.toFloat(), it.z.toFloat()) }).takeLast(300)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun streamSensor(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) { /* Offline recording or firmware can make a stream unavailable. */ }
+    }
+
+    fun stopLive() {
+        stopLiveHr()
+        liveSensorJob?.cancel()
+        liveSensorJob = null
+        _ppg.value = emptyList()
+        _acc.value = emptyList()
+    }
+
     /** Starts autonomous recording on the wearable (BLE may disconnect afterwards). */
-    fun startOffline() = launchBusy("Starting offline PPG + ACC...") {
+    fun startOffline(streams: Set<SensorStream>) = launchBusy("Starting offline recording…") {
         val id = requireConnected()
+        stopLive()
         val available = api.getAvailableOfflineRecordingDataTypes(id)
         val active = api.getOfflineRecordingStatus(id)
         val results = mutableListOf<String>()
-        for (type in listOf(PolarBleApi.PolarDeviceDataType.PPG, PolarBleApi.PolarDeviceDataType.ACC)) {
+        for (stream in streams + SensorStream.HR) {
+            val type = stream.type
             if (type !in available) {
                 results += type.name + " unavailable"
                 continue
@@ -149,54 +262,86 @@ class PolarController(context: Context, private val store: RecordingStore) {
                 continue
             }
             try {
-                val settings = api.requestOfflineRecordingSettings(id, type).maxSettings()
+                val settings = if (stream == SensorStream.HR) null else api.requestOfflineRecordingSettings(id, type).maxSettings()
                 api.startOfflineRecording(id, type, settings)
+                _recording.value = true
                 results += type.name + " started"
-            } catch (ex: Exception) { results += type.name + " failed: " + ex.message }
+            } catch (ex: CancellationException) { throw ex }
+            catch (ex: Exception) { results += type.name + " failed: " + ex.message }
         }
         _status.value = results.joinToString("; ")
     }
 
     fun stopOffline() = launchBusy("Stopping offline recording...") {
-        val id = requireConnected()
-        val active = api.getOfflineRecordingStatus(id)
-        val results = mutableListOf<String>()
-        for (type in listOf(PolarBleApi.PolarDeviceDataType.PPG, PolarBleApi.PolarDeviceDataType.ACC)) {
-            if (type in active) {
-                try {
-                    api.stopOfflineRecording(id, type)
-                    results += type.name + " stopped"
-                } catch (ex: Exception) { results += type.name + " failed: " + ex.message }
-            }
-        }
-        _status.value = results.ifEmpty { listOf("No PPG/ACC recordings running") }.joinToString("; ")
+        stopActiveRecordings(requireConnected())
+        _status.value = "Recording stopped. Ready to sync."
     }
 
-    /** Downloads every unsynced offline file. Leaves originals on the device for safety. */
-    fun sync() = launchBusy("Listing recordings...") {
-        val id = requireConnected()
-        val entries = api.listOfflineRecordings(id).toList().filter { entry ->
-            entry.type in setOf(
-                PolarBleApi.PolarDeviceDataType.PPG,
-                PolarBleApi.PolarDeviceDataType.ACC,
-                PolarBleApi.PolarDeviceDataType.GYRO,
-                PolarBleApi.PolarDeviceDataType.MAGNETOMETER
-            )
-        }
-        val total = entries.size
-        var downloaded = 0
-        var skipped = 0
-        for ((index, entry) in entries.withIndex()) {
-            _status.value = "Syncing " + entry.type.name + " (" + (index + 1) + "/" + total + ")"
-            if (store.hasCopy(id, entry)) {
-                skipped++
-            } else {
-                val raw = api.getOfflineRecord(id, entry)
-                if (store.persist(id, entry, raw)) downloaded++
+    private suspend fun stopActiveRecordings(id: String) {
+        val failures = mutableListOf<String>()
+        for (type in api.getOfflineRecordingStatus(id)) {
+            try {
+                api.stopOfflineRecording(id, type)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                failures += type.name
             }
-            _progress.value = (index + 1).toFloat() / total.coerceAtLeast(1)
         }
-        _status.value = "Sync complete: " + downloaded + " files saved, " + skipped + " already synced"
+        check(failures.isEmpty()) { "Couldn't stop ${failures.joinToString()} on the sensor." }
+        _recording.value = false
+    }
+
+    fun sync() = launchBusy("Syncing recordings…") {
+        try {
+            _sync.value = SyncState(SyncStep.CONNECTING, message = "Connecting to device…")
+            val id = requireConnected()
+            stopLive()
+            stopActiveRecordings(id)
+            val supported = SensorStream.entries.map { it.type }.toSet()
+            val entries = api.listOfflineRecordings(id).toList().filter { it.type in supported }
+            val pending = entries.filterNot { store.hasCopy(id, it) }
+            val total = pending.sumOf { it.size.coerceAtLeast(1L) }.coerceAtLeast(1L)
+            var completedBytes = 0L
+            val saved = mutableSetOf<String>()
+            val failures = mutableListOf<String>()
+            for (entry in pending) {
+                val size = entry.size.coerceAtLeast(1L)
+                _sync.value = SyncState(SyncStep.DOWNLOADING, completedBytes.toFloat() / total, "Downloading from device…")
+                try {
+                    var raw: PolarOfflineRecordingData? = null
+                    api.getOfflineRecordWithProgress(id, entry).collect { result ->
+                        when (result) {
+                            is PolarOfflineRecordingResult.Progress -> {
+                                val part = result.progressPercent.coerceIn(0, 100) / 100f
+                                _sync.value = SyncState(SyncStep.DOWNLOADING, (completedBytes + size * part) / total,
+                                    "Downloading from device…")
+                            }
+                            is PolarOfflineRecordingResult.Complete -> raw = result.data
+                        }
+                    }
+                    if (store.persist(id, entry, checkNotNull(raw))) saved += entry.path.substringBeforeLast('/')
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    failures += entry.type.name
+                }
+                completedBytes += size
+            }
+            if (saved.isEmpty() && failures.isNotEmpty()) error("Couldn't download ${failures.joinToString()}. Try syncing again.")
+            _sync.value = SyncState(SyncStep.CONVERTING, 1f, "Converting to CSV…")
+            store.exportDaily(SensorStream.entries.toSet())
+            _sync.value = SyncState(SyncStep.SAVING, 1f, "Saving to phone…")
+            val summary = if (saved.isEmpty()) "No new recordings to sync." else "${saved.size} recording${if (saved.size == 1) "" else "s"} synced."
+            val message = if (failures.isEmpty()) summary else "$summary Couldn't download ${failures.joinToString()}."
+            _sync.value = SyncState(SyncStep.COMPLETE, 1f, message)
+            _status.value = message
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            _sync.value = SyncState(message = error.message ?: "Sync failed. Try again.")
+            throw error
+        }
     }
 
     private fun requireConnected(): String = _connected.value
@@ -206,9 +351,9 @@ class PolarController(context: Context, private val store: RecordingStore) {
         if (_busy.value) return
         scope.launch {
             _busy.value = true
-            _progress.value = 0f
             _status.value = startMessage
             try { action() }
+            catch (ex: CancellationException) { throw ex }
             catch (ex: Exception) {
                 _status.value = "Operation failed: " + (ex.message ?: ex.javaClass.simpleName)
             } finally { _busy.value = false }
@@ -216,7 +361,7 @@ class PolarController(context: Context, private val store: RecordingStore) {
     }
 
     fun close() {
-        liveHrJob?.cancel()
+        stopLive()
         scanJob?.cancel()
         scope.cancel()
         api.shutDown()
