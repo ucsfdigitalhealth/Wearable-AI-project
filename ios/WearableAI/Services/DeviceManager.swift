@@ -38,6 +38,8 @@ final class DeviceManager {
     /// Streams the sensor is recording on its own (offline recording).
     private(set) var sensorRecordingStreams: Set<SensorStream> = []
     private(set) var isUpdatingSensorRecording = false
+    /// When this app last started a recording on the sensor (nil if unknown or stopped).
+    private(set) var sensorRecordingStart = UserDefaults.standard.object(forKey: "sensorRecordingStart") as? Date
     private(set) var recordingError: String?
 
     private(set) var recentPPG: [PPGSample] = []
@@ -207,6 +209,10 @@ final class DeviceManager {
             recordingError = error.localizedDescription
         }
         await refreshRecordingStatus()
+        if isSensorRecording && sensorRecordingStart == nil {
+            sensorRecordingStart = .now
+            UserDefaults.standard.set(sensorRecordingStart, forKey: "sensorRecordingStart")
+        }
         isUpdatingSensorRecording = false
     }
 
@@ -219,6 +225,8 @@ final class DeviceManager {
         var stopped = true
         do {
             try await source.stopRecording()
+            sensorRecordingStart = nil
+            UserDefaults.standard.removeObject(forKey: "sensorRecordingStart")
         } catch {
             recordingError = error.localizedDescription
             stopped = false

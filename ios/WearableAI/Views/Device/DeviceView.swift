@@ -39,8 +39,13 @@ struct DeviceView: View {
                 .padding(.vertical, 4)
 
             if device.pendingRecordings.isEmpty {
-                Label("No new recordings", systemImage: "checkmark.circle")
-                    .foregroundStyle(.secondary)
+                Label(
+                    device.recordingsToRemove.isEmpty
+                        ? "No new recordings"
+                        : "No new recordings (\(device.recordingsToRemove.count) already saved, still on the sensor)",
+                    systemImage: "checkmark.circle"
+                )
+                .foregroundStyle(.secondary)
             } else {
                 Label(
                     "\(device.pendingRecordings.count) new recordings (\(device.pendingBytes.fileSizeText))",
@@ -52,8 +57,13 @@ struct DeviceView: View {
 
         Section {
             LabeledContent {
-                Text(device.isSensorRecording ? "Recording" : "Not recording")
-                    .foregroundStyle(device.isSensorRecording ? .red : .secondary)
+                if device.isSensorRecording, let start = device.sensorRecordingStart {
+                    Text("Recording since \(start.formatted(date: .omitted, time: .shortened))")
+                        .foregroundStyle(.red)
+                } else {
+                    Text(device.isSensorRecording ? "Recording" : "Not recording")
+                        .foregroundStyle(device.isSensorRecording ? .red : .secondary)
+                }
             } label: {
                 Label("Sensor", systemImage: "record.circle")
             }
@@ -77,7 +87,7 @@ struct DeviceView: View {
         } header: {
             Text("Recording")
         } footer: {
-            Text("Once started, the sensor records on its own, even away from the phone. Syncing stops the recording; start it again afterwards.")
+            Text("Once started, the sensor records on its own, even away from the phone. Record for at least 10 minutes before syncing: the sensor can take up to 5 minutes to start saving. Syncing stops the recording; start it again afterwards.")
         }
 
         Section {

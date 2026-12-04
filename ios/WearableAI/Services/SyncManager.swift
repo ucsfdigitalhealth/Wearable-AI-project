@@ -60,6 +60,7 @@ final class SyncManager {
 
         currentStep = .connecting
         device.stopLiveStreams()
+        let wasRecording = device.isSensorRecording
         // Polar recommends stopping recordings before reading or deleting them.
         guard await device.stopSensorRecording() else {
             fail("Couldn't stop the recording on the sensor: \(device.recordingError ?? "unknown error")")
@@ -67,6 +68,14 @@ final class SyncManager {
         }
         do {
             try await device.refreshRecordings()
+            // The sensor can take a moment to finish writing a recording it just stopped,
+            // so look again for up to ~15 seconds before deciding there's nothing new.
+            var attempts = 0
+            while wasRecording && device.pendingRecordings.isEmpty && attempts < 5 {
+                try await Task.sleep(for: .seconds(3))
+                try await device.refreshRecordings()
+                attempts += 1
+            }
         } catch {
             fail("Couldn't list the recordings on the sensor: \(error.localizedDescription)")
             return
