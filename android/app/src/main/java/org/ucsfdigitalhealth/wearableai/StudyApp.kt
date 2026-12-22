@@ -163,6 +163,7 @@ internal fun StudyApp(
                                         ActionButton(if (recording) "Stop recording" else "Start recording", ready && !busy) {
                                             if (recording) polar.stopOffline() else polar.startOffline(streams)
                                         }
+                                        Hint("Record for at least 10 minutes before syncing so the sensor has time to start saving. Syncing stops the recording.")
                                         TextButton(onClick = polar::disconnect, enabled = !busy) { Text("Disconnect", color = MaterialTheme.colorScheme.error) }
                                     }
                                 }

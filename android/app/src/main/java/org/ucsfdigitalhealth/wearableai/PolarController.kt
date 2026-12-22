@@ -1,6 +1,7 @@
 package org.ucsfdigitalhealth.wearableai
 
 import android.content.Context
+import android.os.SystemClock
 import com.polar.androidcommunications.api.ble.model.DisInfo
 import com.polar.sdk.api.PolarBleApi
 import com.polar.sdk.api.PolarBleApiCallback
@@ -16,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
@@ -48,6 +50,7 @@ class PolarController(context: Context, private val store: RecordingStore) {
     private var liveHrJob: Job? = null
     private var liveSensorJob: Job? = null
     private var deviceId: String? = null
+    private var lastStop: Pair<String, Long>? = null
     private val _devices = MutableStateFlow<List<SensorDevice>>(emptyList())
     private val _connected = MutableStateFlow<String?>(null)
     private val _status = MutableStateFlow("Disconnected")
@@ -278,8 +281,9 @@ class PolarController(context: Context, private val store: RecordingStore) {
     }
 
     private suspend fun stopActiveRecordings(id: String) {
+        val active = api.getOfflineRecordingStatus(id)
         val failures = mutableListOf<String>()
-        for (type in api.getOfflineRecordingStatus(id)) {
+        for (type in active) {
             try {
                 api.stopOfflineRecording(id, type)
             } catch (error: CancellationException) {
@@ -289,6 +293,7 @@ class PolarController(context: Context, private val store: RecordingStore) {
             }
         }
         check(failures.isEmpty()) { "Couldn't stop ${failures.joinToString()} on the sensor." }
+        if (active.isNotEmpty()) lastStop = id to SystemClock.elapsedRealtime()
         _recording.value = false
     }
 
@@ -299,8 +304,15 @@ class PolarController(context: Context, private val store: RecordingStore) {
             stopLive()
             stopActiveRecordings(id)
             val supported = SensorStream.entries.map { it.type }.toSet()
-            val entries = api.listOfflineRecordings(id).toList().filter { it.type in supported }
-            val pending = entries.filterNot { store.hasCopy(id, it) }
+            val recentlyStopped = lastStop?.let { (device, time) ->
+                device == id && SystemClock.elapsedRealtime() - time <= 15_000L
+            } ?: false
+            val pending = waitForPendingRecordings(recentlyStopped, listPending = {
+                api.listOfflineRecordings(id).toList().filter { it.type in supported && !store.hasCopy(id, it) }
+            }, pause = {
+                _sync.value = SyncState(SyncStep.CONNECTING, message = "Waiting for the sensor to finish saving its recording…")
+                delay(3_000)
+            })
             val total = pending.sumOf { it.size.coerceAtLeast(1L) }.coerceAtLeast(1L)
             var completedBytes = 0L
             val saved = mutableSetOf<String>()
@@ -366,4 +378,21 @@ class PolarController(context: Context, private val store: RecordingStore) {
         scope.cancel()
         api.shutDown()
     }
+}
+
+/** Polar may take a few seconds to finalize a recording after it stops. */
+internal suspend fun <T> waitForPendingRecordings(
+    recentlyStopped: Boolean,
+    listPending: suspend () -> List<T>,
+    pause: suspend () -> Unit
+): List<T> {
+    var pending = listPending()
+    if (recentlyStopped) {
+        repeat(5) {
+            if (pending.isNotEmpty()) return pending
+            pause()
+            pending = listPending()
+        }
+    }
+    return pending
 }
